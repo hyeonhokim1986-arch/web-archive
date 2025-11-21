@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""
+Web Archive Crawler
+삼성 UK 웹사이트의 페이지들을 크롤링하여 날짜별로 저장
+"""
+
+import requests
+from bs4 import BeautifulSoup
+from urllib.parse import urljoin, urlparse
+import os
+import json
+from datetime import datetime
+import time
+import hashlib
+
+class WebArchiver:
+    def __init__(self, base_url, max_pages=100):
+        self.base_url = base_url
+        self.max_pages = max_pages
+        self.visited_urls = set()
+        self.pages_to_crawl = [base_url]
+        self.archived_pages = []
+        
+        # 오늘 날짜로 저장 폴더 생성
+        self.today = datetime.now().strftime('%Y-%m-%d')
+        self.archive_dir = f'../archives/{self.today}'
+        os.makedirs(self.archive_dir, exist_ok=True)
+        
+        # User-Agent 설정 (로봇이 아닌 것처럼)
+        self.headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36'
+        }
+    
+    def is_valid_url(self, url):
+        """URL이 크롤링 대상인지 확인"""
+        parsed = urlparse(url)
+        base_parsed = urlparse(self.base_url)
+        
+        # 같은 도메인이고 /uk 경로 하위인지 확인
+        return (parsed.netloc == base_parsed.netloc and 
+                parsed.path.startswith('/uk'))
+    
+    def get_page_content(self, url):
+        """페이지 내용 가져오기"""
+        try:
+            response = requests.get(url, headers=self.headers, timeout=10)
+            response.raise_for_status()
+            return response.text
+        except Exception as e:
+            print(f"Error fetching {url}: {e}")
+            return None
+    
+    def extract_links(self, html, current_url):
+        """HTML에서 링크 추출"""
+        soup = BeautifulSoup(html, 'html.parser')
+        links = []
+        
+        for link in soup.find_all('a', href=True):
+            absolute_url = urljoin(current_url, link['href'])
+            # 쿼리 파라미터 제거 (같은 페이지로 간주)
+            clean_url = absolute_url.split('?')[0].split('#')[0]
+            
+            if self.is_valid_url(clean_url) and clean_url not in self.visited_urls:
+                links.append(clean_url)
+        
+        return links
+    
+    def save_page(self, url, html):
+        """페이지를 파일로 저장"""
+        # URL을 파일명으로 변환 (해시 사용)
+        url_hash = hashlib.md5(url.encode()).hexdigest()[:10]
+        # URL 경로를 파일명에 포함
+        path_part = urlparse(url).path.replace('/', '_').strip('_')
+        if not path_part:
+            path_part = 'index'
+        
+        filename = f"{path_part}_{url_hash}.html"
+        filepath = os.path.join(self.archive_dir, filename)
+        
+        with open(filepath, 'w', encoding='utf-8') as f:
+            f.write(html)
+        
+        return filename
+    
+    def crawl(self):
+        """크롤링 실행"""
+        print(f"Starting crawl of {self.base_url}")
+        print(f"Max pages: {self.max_pages}")
+        
+        while self.pages_to_crawl and len(self.visited_urls) < self.max_pages:
+            current_url = self.pages_to_crawl.pop(0)
+            
+            if current_url in self.visited_urls:
+                continue
+            
+            print(f"Crawling [{len(self.visited_urls)+1}/{self.max_pages}]: {current_url}")
+            
+            # 페이지 가져오기
+            html = self.get_page_content(current_url)
+            if not html:
+                continue
+            
+            # 페이지 저장
+            filename = self.save_page(current_url, html)
+            self.visited_urls.add(current_url)
+            
+            # 메타데이터 저장
+            self.archived_pages.append({
+                'url': current_url,
+                'filename': filename,
+                'title': self.extract_title(html),
+                'crawled_at': datetime.now().isoformat()
+            })
+            
+            # 새 링크 추출 및 추가
+            new_links = self.extract_links(html, current_url)
+            for link in new_links:
+                if link not in self.visited_urls and link not in self.pages_to_crawl:
+                    self.pages_to_crawl.append(link)
+            
+            # 서버 부담 줄이기 위해 대기
+            time.sleep(1)
+        
+        print(f"\nCrawl completed! Archived {len(self.visited_urls)} pages")
+        return self.archived_pages
+    
+    def extract_title(self, html):
+        """페이지 제목 추출"""
+        try:
+            soup = BeautifulSoup(html, 'html.parser')
+            title = soup.find('title')
+            return title.text.strip() if title else 'No Title'
+        except:
+            return 'No Title'
+    
+    def save_metadata(self):
+        """메타데이터를 JSON 파일로 저장"""
+        metadata = {
+            'date': self.today,
+            'base_url': self.base_url,
+            'total_pages': len(self.archived_pages),
+            'pages': self.archived_pages
+        }
+        
+        # 날짜별 메타데이터
+        metadata_file = os.path.join(self.archive_dir, 'metadata.json')
+        with open(metadata_file, 'w', encoding='utf-8') as f:
+            json.dump(metadata, f, indent=2, ensure_ascii=False)
+        
+        # 전체 인덱스 업데이트
+        self.update_index()
+    
+    def update_index(self):
+        """전체 인덱스 파일 업데이트"""
+        index_file = '../index.json'
+        
+        # 기존 인덱스 읽기
+        if os.path.exists(index_file):
+            with open(index_file, 'r', encoding='utf-8') as f:
+                index = json.load(f)
+        else:
+            index = {'dates': []}
+        
+        # 오늘 날짜 정보 추가/업데이트
+        date_entry = {
+            'date': self.today,
+            'page_count': len(self.archived_pages),
+            'base_url': self.base_url
+        }
+        
+        # 기존 날짜 제거 후 추가
+        index['dates'] = [d for d in index['dates'] if d['date'] != self.today]
+        index['dates'].append(date_entry)
+        
+        # 날짜순 정렬 (최신순)
+        index['dates'].sort(key=lambda x: x['date'], reverse=True)
+        
+        with open(index_file, 'w', encoding='utf-8') as f:
+            json.dump(index, f, indent=2, ensure_ascii=False)
+
+
+def main():
+    # 설정
+    BASE_URL = 'https://www.samsung.com/uk/'
+    MAX_PAGES = 100
+    
+    # 크롤러 실행
+    archiver = WebArchiver(BASE_URL, MAX_PAGES)
+    archiver.crawl()
+    archiver.save_metadata()
+    
+    print(f"\n✅ Archive saved to: {archiver.archive_dir}")
+    print(f"📊 Total pages archived: {len(archiver.archived_pages)}")
+
+
+if __name__ == '__main__':
+    main()
+```
+
+5. `Commit new file` 클릭
+
+### 2단계: requirements.txt 만들기
+
+1. 다시 `Add file` → `Create new file`
+2. 파일 이름: `crawler/requirements.txt`
+3. 내용:
+```
+requests==2.31.0
+beautifulsoup4==4.12.2
+lxml==4.9.3
